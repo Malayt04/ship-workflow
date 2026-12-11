@@ -16,7 +16,7 @@ exhausted, blocked work).
 
 Hard gates:
 * Never push, open a PR, merge, or deploy without explicit user approval after handoff.
-* Never mark a task complete without `review.md` and `verification.md` with passing critical checks.
+* Never mark a task complete without review and verification artifacts (compact sections in smaller lanes) with passing critical checks.
 * Every agent correction must become a deterministic check (lint/type/test) or an architectural fix; only judgment-based guidance becomes a prose rule.
 * Propose rulebook additions with `ship-rulebook`; write to `~/.agents/AGENT_RULES.md` or `<repo>/docs/agent-rules.md` only after user approval.
 * Keep skills task-agnostic: stack-specific commands belong in `references/stacks.md` adapters, never in generic stages.

@@ -52,5 +52,5 @@ Screenshots / traces: <paths>
 <passed>/<total> passed; <n> blocked; residual risks: <list>
 ```
 
-Gate: `loopctl gate <issue> verify --passed --evidence <file>` only when every
+Gate: `loopctl gate <issue> verify --passed --run "<check>" --evidence <file>` only when every
 critical check passed and evidence paths exist; otherwise `--failed`.

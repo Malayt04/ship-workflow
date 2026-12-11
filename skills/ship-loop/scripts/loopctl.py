@@ -7,6 +7,7 @@ refuses to advance stages or declare readiness unless the evidence exists.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shlex
@@ -38,13 +39,20 @@ def stage_artifact(state: dict, work_root: str, issue: str, stage: str) -> Path:
     return base / REQUIRED_ARTIFACT[stage]
 
 
-def check_artifact(path: Path, stage: str, compact: bool) -> None:
-    if not path.is_file() or path.stat().st_size == 0:
+def check_artifact(path: Path, stage: str, compact: bool) -> bytes:
+    if not path.is_file() or not path.read_text().strip():
         die(f"stage {stage} requires a non-empty artifact: {path}")
     if compact:
         pattern = rf"^##\s+{re.escape(stage)}\b"
-        if not re.search(pattern, path.read_text(), re.IGNORECASE | re.MULTILINE):
+        text = re.sub(r'<!--.*?-->', '', path.read_text(), flags=re.S)
+        section = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
+        if not section:
             die(f"{path} is missing the '## {stage}' section")
+        body = re.split(r'^##\s+', text[section.end():], flags=re.M)[0].strip()
+        if not body:
+            die(f'empty {stage} section')
+        return body.encode()
+    return path.read_bytes()
 
 
 def now() -> str:
@@ -87,9 +95,9 @@ def has_code_changes(cwd: Path) -> bool:
             cwd=cwd, capture_output=True, text=True, check=False,
         )
     except OSError:
-        return True  # not a git repo; do not block the loop
+        return False
     if result.returncode != 0:
-        return True
+        return False
     lines = [line for line in result.stdout.splitlines() if ".agent-work/" not in line]
     return bool(lines)
 
@@ -98,14 +106,23 @@ def cmd_init(args: argparse.Namespace) -> None:
     path = state_path(args.issue, Path(args.work_root))
     if path.exists() and not args.force:
         die(f"loop already initialised at {path}; use --force to reset")
+    lane = 'fast' if args.compact else args.lane
+    if lane == 'fast' and (args.bug or args.require):
+        die('use standard or full for behavioral work')
+    cap = {'fast': 2, 'standard': 4, 'full': 10}[lane]
+    if args.max_iterations is None:
+        args.max_iterations = min(cap, 6)
+    if not 1 <= args.max_iterations <= cap:
+        die('iteration budget outside lane bounds')
     state = {
-        "issue": args.issue,
+        'version': 2, 'lane': lane, 'author': args.author, 'bug': args.bug,
+        'required': args.require, 'issue': args.issue,
         "created": now(),
         "max_iterations": args.max_iterations,
         "iteration": 1,
         "stage": "intake",
         "status": "RUNNING",
-        "compact": bool(args.compact),
+        "compact": lane != "full",
         "gates": {gate: {"passed": False, "detail": ""} for gate in GATES},
         "timings": {},
         "history": [],
@@ -147,6 +164,25 @@ def cmd_complete(args: argparse.Namespace) -> None:
     stage = args.stage
     if stage != state["stage"]:
         die(f'current stage is {state["stage"]}, not {stage}')
+    if stage in GATES:
+        die('review and verify require gate, not complete')
+    if state.get('version') == 2:
+        if stage == 'implement':
+            if not has_code_changes(Path.cwd()):
+                die('no implementation diff')
+            check_lane(state)
+            if state['bug']:
+                if not state.get('red'):
+                    die('record a failing regression with red first')
+                proof = execute(state['red'], path.parent / 'evidence/green.log')
+                if not proof['passed']:
+                    die('regression still failing')
+                green = (path.parent / 'evidence/green.log').resolve()
+                state['regression_files'][str(green)] = proof['sha256']
+                state['regression_files'][str(green)+'.json'] = hashlib.sha256(Path(str(green)+'.json').read_bytes()).hexdigest()
+                state['green'] = revision()
+        if stage == 'handoff':
+            check_current(state)
     artifact = REQUIRED_ARTIFACT.get(stage) if not state.get("compact") else COMPACT_ARTIFACT
     if artifact:
         target = Path(args.artifact) if args.artifact else stage_artifact(state, args.work_root, args.issue, stage)
@@ -167,58 +203,173 @@ def cmd_complete(args: argparse.Namespace) -> None:
     save(path, state)
 
 
-def cmd_gate(args: argparse.Namespace) -> None:
+def revision():
+    """Bind the review to HEAD, both diff layers and non-ignored new files."""
+    def git(*args):
+        r = subprocess.run(['git', *args], capture_output=True)
+        if r.returncode:
+            die('Git inspection failed; use the worktree root')
+        return r.stdout
+
+    if git('rev-parse', '--show-prefix').strip():
+        die('run at repository root')
+    digest = hashlib.sha256()
+    head = subprocess.run(['git', 'rev-parse', '--verify', 'HEAD'], capture_output=True)
+    digest.update(head.stdout)
+    for opts in (['--cached'], []):
+        digest.update(git('diff', *opts, '--no-ext-diff', '--binary', '--', '.', ':(exclude).agent-work'))
+        digest.update(b'\0')
+    for raw in git('ls-files', '--others', '--exclude-standard', '-z').split(b'\0'):
+        if not raw or raw.startswith(b'.agent-work/'):
+            continue
+        f = Path(raw.decode(errors='surrogateescape'))
+        digest.update(raw + b'\0' + str(f.lstat().st_mode).encode() + b'\0')
+        if f.is_symlink():
+            digest.update(str(f.readlink()).encode())
+        elif f.is_file():
+            with f.open('rb') as stream:
+                digest.update(hashlib.file_digest(stream, 'sha256').digest())
+        else:
+            die('unsupported untracked entry')
+    return digest.hexdigest()
+
+
+def check_lane(state):
+    if state['lane'] != 'full':
+        script = Path(__file__).resolve().parents[2] / 'ship-fastlane/scripts/fastlane.py'
+        if subprocess.run([sys.executable, str(script), 'check', '--lane', state['lane']]).returncode:
+            die('scope grew; restart in a larger lane')
+
+
+def execute(command, evidence, structured=False, marker=None):
+    argv = shlex.split(command)
+    if not argv or Path(argv[0]).name in {'echo','printf','true'}:
+        die('use a real check command')
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, errors='replace', timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        die(f'check blocked: {exc}')
+    text = proc.stdout + '\n' + proc.stderr
+    evidence.write_text(text)
+    passed = proc.returncode == 0 and (not marker or marker in text)
+    if structured:
+        try:
+            payload = json.loads(proc.stdout)
+        except ValueError:
+            payload = None
+        passed = (passed and isinstance(payload, dict) and payload.get('passed') is True
+                  and type(payload.get('failed')) is int and payload['failed'] == 0)
+    else:
+        clean = re.sub(r'\b0\s+(?:failed|errors?|failures?)\b', '', text, flags=re.I)
+        if re.search(r'\b(?:[1-9]\d*\s+(?:failed|errors?|failures?)|traceback|not passed)\b|^\s*(?:FAILED|FAIL|ERROR)\b', clean, re.I | re.M):
+            passed = False
+    report = dict(argv=argv, exit_code=proc.returncode, passed=passed, at=now(),
+                  sha256=hashlib.sha256(evidence.read_bytes()).hexdigest())
+    Path(str(evidence)+'.json').write_text(json.dumps(report, indent=2))
+    return report
+
+
+def cmd_red(args):
     path = state_path(args.issue, Path(args.work_root))
     state = load(path)
-    gate = args.gate
-    if gate not in GATES:
-        die(f"gate must be one of: {', '.join(GATES)}")
-    if gate != state["stage"]:
-        die(f'current stage is {state["stage"]}; gate {gate} belongs to that stage')
-
-    if args.run:
-        if not args.passed:
-            die("--run requires --passed")
-        if not args.evidence:
-            die("--run requires --evidence <file>")
-        proc = subprocess.run(
-            shlex.split(args.run), capture_output=True, text=True, check=False
-        )
-        evidence_file = Path(args.evidence).expanduser()
-        evidence_file.parent.mkdir(parents=True, exist_ok=True)
-        evidence_file.write_text(proc.stdout + proc.stderr)
-        args.detail = (args.detail + " | " if args.detail else "") + f"run={args.run!r}"
-        if proc.returncode != 0:
-            args.passed = False
-            args.detail += f" exit={proc.returncode}"
-
-    state["gates"][gate] = {"passed": args.passed, "detail": args.detail or ""}
-    mark_timing(state, gate)
-    record(state, f"gate:{gate}={'pass' if args.passed else 'fail'}", args.detail or "")
-    if not args.passed:
-        _loop_back(state, f"{gate} gate failed: {args.detail or 'no detail'}")
-        print(f'GATE FAIL: {gate} → back to implement, iteration {state["iteration"]}/{state["max_iterations"]}')
-    else:
-        evidence = _check_evidence(args)
-        state["gates"][gate]["detail"] += f" | evidence={evidence}"
-        state["stage"] = STAGES[STAGES.index(gate) + 1]
-        print(f'GATE PASS: {gate} → {state["stage"]} (evidence: {evidence})')
+    if not state.get('bug') or state['stage'] != 'implement' or state['status'] != 'RUNNING':
+        die('red requires a running bug at implement')
+    output = path.parent / 'evidence/red.log'
+    if state.get('red'):
+        die('baseline already recorded')
+    result = execute(args.run, output)
+    if result['exit_code'] != 1 or not args.expect.strip() or args.expect not in output.read_text():
+        die('expected regression not demonstrated (require exit 1 and assertion text)')
+    state['regression_files'] = {str(output.resolve()): result['sha256'],
+                                 str(output.resolve()) + '.json': hashlib.sha256(Path(str(output)+'.json').read_bytes()).hexdigest()}
+    state['red'] = args.run
+    record(state, 'red', result['sha256'])
     save(path, state)
 
 
-def _check_evidence(args: argparse.Namespace) -> str:
-    """A passing gate must point at evidence that actually says it passed."""
-    if not args.evidence:
-        die("--evidence <file> is required for --passed")
-    evidence = Path(args.evidence)
-    if not evidence.is_file() or evidence.stat().st_size == 0:
-        die(f"evidence file missing or empty: {evidence}")
-    text = evidence.read_text(errors="replace")
-    if args.pass_pattern.lower() not in text.lower():
-        die(f"evidence lacks pass pattern {args.pass_pattern!r}: {evidence}")
-    if re.search(r"\b(failed|error|traceback)\b", text, re.IGNORECASE):
-        die(f"evidence contains failure markers: {evidence}")
-    return str(evidence)
+def check_current(state):
+    current = revision()
+    for gate in GATES:
+        result = state['gates'][gate]
+        if not result['passed'] or result.get('revision') != current:
+            die('missing or stale proof; fail and rerun')
+        if not result.get('note'):
+            die('missing gate notes; fail and rerun')
+        body = check_artifact(Path(result['note']), gate, state['compact'])
+        if hashlib.sha256(body).hexdigest() != result['note_hash']:
+            die('gate notes changed; fail and rerun')
+        for name, expected in (result['files'] | state.get('regression_files', {})).items():
+            f = Path(name)
+            if not f.is_file() or hashlib.sha256(f.read_bytes()).hexdigest() != expected:
+                die('evidence changed; fail and rerun')
+
+
+def cmd_gate(args):
+    path = state_path(args.issue, Path(args.work_root))
+    state = load(path)
+    gate = args.gate
+    if state['status'] != 'RUNNING' or gate != state['stage']:
+        die('gate needs a running loop at the matching stage')
+    result = dict(passed=False, detail=args.detail or '')
+    if args.passed:
+        if not args.evidence or not args.run:
+            die('--evidence and --run required for a passing gate')
+        evidence = Path(args.evidence).expanduser().resolve()
+        files = []
+        if state.get('version') == 2:
+            if not evidence.is_relative_to((path.parent/'evidence').resolve()) and evidence.parent != path.parent.resolve():
+                die('save logs under the issue evidence directory')
+            receipt = Path(str(evidence) + '.json')
+            reserved = {path.resolve(), (path.parent / 'peer.json').resolve()}
+            for item in state['gates'].values():
+                reserved.update(map(Path, item.get('files', {})))
+            reserved.update(map(Path, state.get('regression_files', {})))
+            if receipt.is_symlink() or {evidence, receipt} & reserved or evidence.suffix == '.md':
+                die('reserved artifact name')
+            check_lane(state)
+            note = stage_artifact(state, args.work_root, args.issue, gate).absolute()
+            body = check_artifact(note, gate, state['compact'])
+            result.update(note=str(note), note_hash=hashlib.sha256(body).hexdigest())
+            rev = revision()
+            if not has_code_changes(Path.cwd()):
+                die('missing implementation diff')
+            if state.get('bug') and state.get('green') != rev:
+                die('regression proof is stale')
+            if gate == 'review' and state['lane'] != 'fast':
+                peer = path.parent / 'peer.json'
+                if not peer.is_file():
+                    die('independent peer.json required')
+                data = json.loads(peer.read_text())
+                name = data.get('reviewer') if isinstance(data, dict) else None
+                if (not isinstance(name, str) or not name.strip() or name.strip().casefold() == state['author'].strip().casefold()
+                        or data.get('revision') != rev or data.get('passed') is not True or data.get('findings') != []):
+                    die('need distinct reviewer and clean verdict for this revision')
+                files.append(peer)
+            if gate == 'verify':
+                if state['gates']['review'].get('revision') != rev:
+                    die('review is stale')
+                for key in state['required']:
+                    f = path.parent / (key+'.md')
+                    check_artifact(f, key, False)
+                    files.append(f)
+            result['revision'] = rev
+        proof = execute(args.run, evidence, args.json_result, args.pass_pattern)
+        files.extend([evidence, Path(str(evidence)+'.json')])
+        result.update(passed=proof['passed'], detail=f"exit={proof['exit_code']} evidence={evidence}",
+                      files={str(f.resolve()):hashlib.sha256(f.read_bytes()).hexdigest() for f in files})
+        if 'revision' in result and revision() != result['revision']:
+            result.update(passed=False, detail='check changed revision')
+    state['gates'][gate] = result
+    mark_timing(state, gate)
+    record(state, f"gate:{gate}=" + ('pass' if result['passed'] else 'fail'), result['detail'])
+    if not result['passed']:
+        _loop_back(state, f"{gate} gate failed: {result['detail']}")
+        save(path, state)
+        die(f"GATE FAIL: {gate}: {result['detail']}", 1)
+    state['stage'] = STAGES[STAGES.index(gate) + 1]
+    save(path, state)
+    print(f'GATE PASS: {gate} → {state["stage"]} (evidence: {evidence})')
 
 
 def _loop_back(state: dict, reason: str) -> None:
@@ -236,6 +387,8 @@ def _loop_back(state: dict, reason: str) -> None:
 def cmd_fail(args: argparse.Namespace) -> None:
     path = state_path(args.issue, Path(args.work_root))
     state = load(path)
+    if state["status"] not in {"RUNNING", "READY"}:
+        die("loop is paused or escalated")
     _loop_back(state, args.reason)
     record(state, "fail", args.reason)
     print(
@@ -249,6 +402,8 @@ def cmd_fail(args: argparse.Namespace) -> None:
 def cmd_checkpoint(args: argparse.Namespace) -> None:
     path = state_path(args.issue, Path(args.work_root))
     state = load(path)
+    if state["status"] != "RUNNING":
+        die("only running loops may pause")
     state["status"] = "WAITING_HUMAN"
     record(state, "checkpoint", args.question)
     save(path, state)
@@ -369,6 +524,8 @@ def cmd_handoff(args: argparse.Namespace) -> None:
     state = load(path)
     if state["status"] != "READY":
         die(f'status is {state["status"]}; only READY loops may hand off')
+    if state.get('version') == 2:
+        check_current(state)
     artifact = stage_artifact(state, args.work_root, args.issue, "handoff")
     if not artifact.is_file():
         die(f"missing {artifact}")
@@ -382,12 +539,21 @@ def main() -> None:
 
     p = sub.add_parser("init")
     p.add_argument("issue")
-    p.add_argument("--max-iterations", type=int, default=6)
+    p.add_argument('--max-iterations', type=int)
+    p.add_argument('--lane', choices=['fast','standard','full'], default='full')
+    p.add_argument('--bug', action='store_true')
+    p.add_argument('--author', default='implementer')
+    p.add_argument('--require', action='append', choices=['browser','performance','upstream','research','retrospective'], default=[])
     p.add_argument("--compact", action="store_true", help="fast lane: one fastlane.md with ## <stage> sections")
     p.add_argument("--force", action="store_true")
     p.set_defaults(func=cmd_init)
 
-    for name, func in (("status", cmd_status),):
+    p = sub.add_parser('red')
+    p.add_argument('issue')
+    p.add_argument('--run', required=True)
+    p.add_argument('--expect', required=True)
+    p.set_defaults(func=cmd_red)
+    for name, func in (("status", cmd_status), ('revision', lambda args: print(revision()))):
         p = sub.add_parser(name)
         p.add_argument("issue")
         p.set_defaults(func=func)
@@ -408,7 +574,8 @@ def main() -> None:
     p.add_argument("--detail")
     p.add_argument("--evidence", help="required with --passed: file containing pass output")
     p.add_argument("--run", help="execute this command and write its output to --evidence")
-    p.add_argument("--pass-pattern", default="passed", help="marker expected in evidence (default: passed)")
+    p.add_argument('--pass-pattern', help='optional extra output assertion')
+    p.add_argument('--json-result', action='store_true', help='expect JSON with passed=true and failed=0')
     p.set_defaults(func=cmd_gate)
 
     p = sub.add_parser("fail")

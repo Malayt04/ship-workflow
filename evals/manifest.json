@@ -118,7 +118,7 @@
     "command": "python3 ~/.agents/scripts/install.py --dry-run",
     "cwd": "~/.agents/evals/fixtures/git-repo",
     "expect_exit": 0,
-    "expect_out": "DRY RUN: 12 skill\\(s\\)"
+    "expect_out": "DRY RUN: 20 skill\\(s\\)"
   },
   {
     "id": "cross-root-sync",
@@ -178,9 +178,10 @@
     "id": "loop-gate-run-captures-evidence",
     "skill": "ship-loop",
     "setup": "cp ~/.agents/evals/fixtures/gate-run/loop-state.template.json ~/.agents/evals/fixtures/gate-run/.agent-work/gate-run/loop-state.json",
-    "command": "python3 ~/.agents/skills/ship-loop/scripts/loopctl.py --work-root ~/.agents/evals/fixtures/gate-run/.agent-work gate gate-run review --passed --run \"echo passed\" --evidence ~/.agents/evals/fixtures/gate-run/evidence/review.txt",
+    "command": "python3 ~/.agents/skills/ship-loop/scripts/loopctl.py --work-root ~/.agents/evals/fixtures/gate-run/.agent-work gate gate-run review --passed --run \"python3 -c 'import json; json.load(open(\\\"loop-state.template.json\\\"))'\" --evidence ~/.agents/evals/fixtures/gate-run/evidence/review.txt",
     "expect_exit": 0,
-    "expect_out": "GATE PASS"
+    "expect_out": "GATE PASS",
+    "cwd": "~/.agents/evals/fixtures/gate-run"
   },
   {
     "id": "stack-detect-node",
@@ -216,5 +217,13 @@
     "command": "python3 ~/.agents/skills/ship-git/scripts/gitctl.py check-pr-base --base \"feat(main)/installer-and-ci\"",
     "expect_exit": 2,
     "expect_out": "PR base must be 'main'"
+  },
+  {
+    "id": "ship-v2-contracts",
+    "skill": "ship-loop",
+    "command": "python3 ~/.agents/evals/test_ship_v2.py",
+    "expect_exit": 0,
+    "expect_out": "OK",
+    "timeout": 90
   }
 ]

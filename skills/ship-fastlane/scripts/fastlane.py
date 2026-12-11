@@ -21,49 +21,68 @@ def die(message: str) -> None:
     raise SystemExit(2)
 
 
-def git_files() -> list[str]:
-    result = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True)
-    if result.returncode != 0:
-        die("not a git repository; pass --files explicitly")
-    files = set()
-    for line in result.stdout.splitlines():
-        path = line[3:].split(" -> ")[-1]
-        if ".agent-work/" not in path:
-            files.add(path)
-    return sorted(files)
-
-
-def changed_lines(paths: list[str]) -> int:
-    result = subprocess.run(["git", "diff", "--numstat", "--", *paths], capture_output=True, text=True)
-    total = 0
-    for line in result.stdout.splitlines():
-        added, deleted, _ = (line.split("\t") + ["", "", ""])[:3]
-        if added.isdigit():
-            total += int(added)
-        if deleted.isdigit():
-            total += int(deleted)
-    for path in paths:
-        file = Path(path)
-        if file.is_file() and subprocess.run(
-            ["git", "ls-files", "--error-unmatch", path], capture_output=True
-        ).returncode != 0:
-            total += len(file.read_text(errors="replace").splitlines())
-    return total
+def git(*args):
+    result = subprocess.run(['git', *args], capture_output=True)
+    if result.returncode:
+        die('unable to inspect Git changes')
+    return result.stdout
 
 
 def cmd_check(args: argparse.Namespace) -> None:
-    files = args.files or git_files()
+    if git('rev-parse', '--show-prefix').strip():
+        die('run at repository root')
+    files = set()
+    for name in args.files or []:
+        p = Path(name)
+        if p.is_absolute() or '..' in p.parts:
+            die('use repository-relative paths')
+        files.add(str(p))
+    total = 0
+    # Count each layer separately. Cancellation must not hide a large staged patch.
+    for opts in (['--cached'], []):
+        data = git('diff', *opts, '--no-ext-diff', '--no-renames', '--numstat', '-z')
+        for row in data.split(b'\0'):
+            if not row:
+                continue
+            added, removed, raw = row.split(b'\t', 2)
+            name = raw.decode(errors='surrogateescape')
+            if name.startswith('.agent-work/'):
+                continue
+            if not added.isdigit() or not removed.isdigit():
+                die('binary or unresolved diff')
+            files.add(name)
+            total += int(added) + int(removed)
+    for raw in git('ls-files', '--others', '--exclude-standard', '-z').split(b'\0'):
+        if not raw or raw.startswith(b'.agent-work/'):
+            continue
+        file = Path(raw.decode(errors='surrogateescape'))
+        if file.is_symlink() or not file.is_file():
+            die('unsupported file type')
+        files.add(str(file))
+        with file.open('rb') as stream:
+            for line in stream:
+                if b'\0' in line:
+                    die('binary file')
+                total += 1
+    standard = args.lane == 'standard'
+    limit, size = (6, 200) if standard else (2, 40)
     if not files:
-        die("no changed files")
-    if len(files) > 2:
-        die(f"{len(files)} files changed; fast lane allows 2")
-    for path in files:
-        if RISKY.search(path):
-            die(f"risky path: {path}")
-    lines = changed_lines(files)
-    if lines > 40:
-        die(f"{lines} changed lines; fast lane allows 40")
-    print(f"ELIGIBLE: {len(files)} file(s), {lines} changed lines")
+        die('no changed files')
+    if len(files) > limit:
+        die(f'{len(files)} files changed; {args.lane} allows {limit}')
+    if total > size:
+        die(f'{total} changed lines; {args.lane} allows {size}')
+    for name in files:
+        p = Path(name)
+        if (re.search(r'(^|/)([^/]*(requirements|constraints)[^/]*|cmakelists)\.txt$|(^|/)(requirements|constraints)/', name, re.I) or
+                RISKY.search(name) or p.is_symlink() or any(part.startswith('.') for part in p.parts) or
+                re.search(r'(^|[._/-])(api|auth|security|permissions?|infra|deploy|billing|schema|secrets?|migrations?|credentials?|payment)([._/-]|$)', name, re.I)):
+            die(f'risky path: {name}')
+        if not standard and not (p.suffix.lower() in {'.md', '.rst'} or
+                                 p.name.lower() in {'readme.txt', 'license.txt', 'changelog.txt'} or
+                                 re.search(r'(^|/)(__tests__|tests?|spec)/|(^|/)test_[^/]+\.py$|\.(spec|test)\.[^/]+$', name)):
+            die('non-documentation or non-test change requires standard/full review')
+    print(f'ELIGIBLE: {len(files)} file(s), {total} changed lines ({args.lane}; scope review still required)')
 
 
 def cmd_scaffold(args: argparse.Namespace) -> None:
@@ -94,6 +113,7 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("check")
     p.add_argument("--files", nargs="*")
+    p.add_argument("--lane", choices=("fast", "standard"), default="fast")
     p.set_defaults(func=cmd_check)
     p = sub.add_parser("scaffold")
     p.add_argument("issue")

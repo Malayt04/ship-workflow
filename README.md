@@ -1,5 +1,18 @@
 # Agent Skills & Delivery System
 
+## Ship V2 routing
+
+Work from the repository root in a clean isolated worktree. Choose scope from intent first, then recheck actual changes at implementation and both gates. Use `~/.agents/skills/ship-loop/scripts/loopctl.py` as L. All seven stages remain mandatory.
+
+- Fast: docs or isolated tests only, 2 files / 40 lines, no product behavior or public contract change. `init ISSUE --lane fast` (2 attempts). Never use for executable config or a product bug.
+- Standard: local, well-understood changes up to 6 files / 200 lines without public API, storage, cross-cutting or sensitive changes. `init ISSUE --lane standard --author SESSION` (4 attempts). Both smaller lanes use `fastlane.py scaffold ISSUE` and one fastlane.md; fill all seven sections, including review and verify. Run `fastlane.py check --lane standard` or `--lane fast`. Paths/size cannot determine intent. Escalate uncertainty to full.
+- Full: default, separate artifacts; 6 attempts, up to 10 for cross-cutting work. Keep product changes uncommitted through review; do not hide work in earlier commits. Start a fresh issue loop when promoting to another lane. Do not force-reset prior evidence.
+
+Use ship-research and ship-upstream for contributions (`--require research --require upstream`). For fixes use ship-reproduce and ship-tdd (`--bug`), starting with a failing assertion. For UI add `--require browser` and ship-browser. For optimization use `--require performance` and ship-performance. For feedback-driven work use `--require retrospective` and ship-retrospective. Pass flags at init. Each required module supplies NAME.md before verify. Add its actual checks to verification; presence alone proves no claim.
+
+Standard/full review requires ship-peer-review and peer.json for `revision ISSUE`. Keep proofs in `.agent-work/ISSUE/evidence/`. Always run real commands via `gate ISSUE review --run "..." --evidence PATH` and `gate ISSUE verify --run "..." --evidence OTHER_PATH`. Prefer `--json-result` for a runner emitting only `{"passed":true,"failed":0}`. Commands run without shell expansion. Save separate logs; never pass credentials. Recheck status after failure: a failed command already loops back; do not count it twice. Missing prerequisites block the current stage. Never publish without fresh explicit approval.
+
+
 Version `0.2.0` — see [CHANGELOG.md](CHANGELOG.md).
 
 A harness-neutral delivery system for coding agents (OpenCode, Claude Code,
@@ -61,7 +74,7 @@ flowchart TB
 ├── AGENT_RULES.md     Global rulebook R-001…R-014 and the rule ledger
 ├── CHANGELOG.md, VERSION
 ├── skills/
-│   ├── ship-*/        12 delivery skills (tracked)
+│   ├── ship-*/        20 delivery skills (tracked)
 │   └── wp-*, blueprint, wordpress-router…   20 WordPress skills (local only)
 ├── scripts/           doctor, installer, link checker, stack detection
 ├── evals/             manifest.json (25 cases), fixtures/, last-report.md
@@ -111,7 +124,7 @@ flowchart TD
     P --> DS["detect-stack.py"]
     DS --> FE{"fastlane.py check<br/>eligible?"}
 
-    FE -- "yes: 2 files or fewer, 40 lines or fewer,<br/>no risky path" --> FL["ship-fastlane<br/>one fastlane.md, 2 iterations"]
+    FE -- "yes: docs/tests, 2 files or fewer, 40 lines or fewer,<br/>no risky path" --> FL["ship-fastlane<br/>one fastlane.md, 2 iterations"]
     FE -- no --> IN["Stage 1: ship-intake<br/>spec.md"]
 
     IN --> IM["Stage 2: implement"]
@@ -241,8 +254,7 @@ stage 2 and by `ship-verify`; they are local and not part of the tracked system.
 `loopctl` never takes the agent's word for it:
 
 - A stage completes only if its artifact exists and is non-empty.
-- `gate --passed` needs an evidence file with a pass marker and no failure
-  markers; empty or marker-less evidence is rejected.
+- `gate --passed` requires a controller-run command and an evidence path.
 - `gate --run "<cmd>"` executes the command itself (no shell), saves the output
   as evidence, and fails the gate on a non-zero exit.
 - `--compact` (fast lane) requires a `## <stage>` heading per stage.
@@ -319,10 +331,10 @@ then `loopctl resume`.
 
 ### 6. The fast lane
 
-For a typo, a one-line config, a single test or a formatting fix:
+For a typo, a documentation change or an isolated test:
 
 ```bash
-python3 skills/ship-fastlane/scripts/fastlane.py check --files a.py b.py
+python3 skills/ship-fastlane/scripts/fastlane.py check --files README.md
 ```
 
 Eligible means **all** of: two files or fewer, 40 changed lines or fewer, no

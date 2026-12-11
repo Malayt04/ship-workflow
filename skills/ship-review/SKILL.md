@@ -23,7 +23,7 @@ introduced errors.
 Invoke `review-agent` with the full diff, `spec.md`, `impact.md`, and both
 rulebooks. Report only defects introduced by this change, each with a
 demonstrable scenario, ordered P0–P3. No speculation, no style nits. If the
-skill is unavailable, apply the same criteria inline.
+skill is unavailable, use a distinct reviewer session via ship-peer-review or checkpoint. Only fast lane permits inline review.
 
 Universal layers:
 
@@ -68,4 +68,4 @@ Stack specifics: `references/stacks.md` and the relevant domain skill.
 
 Gate: no P0/P1, checks pass (or documented pre-existing failures), violations
 fixed or user-approved. Pass with `loopctl gate <issue> review --passed
---evidence <pass-file>`; otherwise `--failed` and return to implementation.
+--run "<check>" --evidence <pass-file>`; otherwise `--failed` and return to implementation.
